@@ -648,6 +648,56 @@ def _get_user_quota_lock(user_id: int) -> threading.Lock:
 
 **Verification**: `tests/test_bookings_concurrency.py::test_quota_holds_under_concurrent_requests` fires 6 concurrent requests (distinct rooms, one user, all inside the quota window) and asserts at most 3 succeed. Failed against the pre-fix code (5 created), passes after the fix.
 
+## Bug 26: Cross-org data leak in `GET /admin/export` via `room_id` + `include_all=true`
+
+**File**: `app/routers/admin.py` (`export`, lines 65-73 originally) and `app/services/export.py` (`fetch_bookings_raw`, lines 22-29)
+
+**What was wrong**: When `include_all=true` was combined with an explicit `room_id`, `generate_export` called `fetch_bookings_raw`, which queried bookings by `room_id` alone with **no organization filter**:
+
+```python
+def fetch_bookings_raw(db: Session, room_id: int) -> list[Booking]:
+    """Load every booking for a single room, ordered by id."""
+    return (
+        db.query(Booking)
+        .filter(Booking.room_id == room_id)
+        .order_by(Booking.id.asc())
+        .all()
+    )
+```
+
+The router handler passed `room_id` straight through without ever checking it belonged to the calling admin's org:
+
+```python
+@router.get("/export")
+def export(
+    room_id: int | None = Query(None),
+    include_all: bool = Query(False),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    csv_body = generate_export(db, admin.org_id, admin.id, room_id, include_all)
+    return Response(content=csv_body, media_type="text/csv")
+```
+
+Every other data-access path in this endpoint (`_fetch_scoped`, used for the default and the no-`room_id` `include_all` cases) correctly joins/filters on `Room.org_id`; only this one parameter combination skipped it.
+
+**Why it caused incorrect behavior**: Business rule #9 (Multi-tenancy) requires org-scoping "on every code path," with cross-org resource IDs "behave as non-existent (→ 404)." This path violated it directly: an admin from any org could pass another org's `room_id` (e.g. by guessing/enumerating small integer IDs) with `include_all=true` and receive that other org's confidential booking data — reference codes, prices, timestamps, user IDs — in the exported CSV with a `200` response. **Empirically confirmed**: an Org B admin retrieved an Org A booking's full data (`CW-001002`, `price_cents: 1234`, etc.) this way before the fix.
+
+**How it was fixed**: Added an explicit org-ownership check in the router before calling `generate_export`, matching the pattern already used elsewhere in the codebase (e.g. `rooms.py`'s `_get_org_room`):
+
+```python
+if room_id is not None:
+    room = db.query(Room).filter(Room.id == room_id, Room.org_id == admin.org_id).first()
+    if room is None:
+        raise AppError(404, "ROOM_NOT_FOUND", "Room not found")
+
+csv_body = generate_export(db, admin.org_id, admin.id, room_id, include_all)
+```
+
+This closes the leak for every caller of this endpoint: `fetch_bookings_raw` is now only ever reached with a `room_id` already verified to belong to the admin's own org.
+
+**Verification**: `tests/test_admin.py::test_export_cross_org_room_id_is_not_leaked` has an Org B admin request Org A's `room_id` with `include_all=true` and asserts `404 ROOM_NOT_FOUND` with no leaked data in the response body. Failed against the original code (`200` with the full leaked CSV row), passes after the fix. `::test_export_same_org_room_id_with_include_all_still_works` confirms the legitimate same-org case still works (passed both before and after, as a regression guard).
+
 ## Test run summary
 
-All bugs verified with `pytest tests/` (38 tests: `test_auth_register.py` ×4, `test_auth_tokens.py` ×5, `test_bookings_create.py` ×6, `test_bookings_read.py` ×7, `test_bookings_cancel.py` ×8, `test_bookings_concurrency.py` ×7, `test_smoke.py` ×1) — all passing, no regressions on the existing booking golden path. The concurrency suite was previously capable of hanging the whole process indefinitely (Bug 23) and now completes in ~20-60 seconds depending on machine load.
+All bugs verified with `pytest tests/` (43 tests: `test_admin.py` ×5, `test_auth_register.py` ×4, `test_auth_tokens.py` ×5, `test_bookings_create.py` ×6, `test_bookings_read.py` ×7, `test_bookings_cancel.py` ×8, `test_bookings_concurrency.py` ×7, `test_smoke.py` ×1) — all passing, no regressions on the existing booking golden path. The concurrency suite was previously capable of hanging the whole process indefinitely (Bug 23) and now completes in ~20-60 seconds depending on machine load.
