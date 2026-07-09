@@ -794,6 +794,36 @@ except IntegrityError:
 
 **Verification**: `tests/test_auth_concurrency.py::test_register_duplicate_username_under_concurrent_registration` (2 concurrent registrations, same org+username, asserts exactly one `201` and one `409`) and `::test_register_duplicate_new_org_under_concurrent_registration` (2 concurrent registrations, same brand-new org_name, asserts both responses are in `{201, 409}`, never `500`). Both pass against the current code.
 
+## Bug 30: `POST /bookings` with a malformed `start_time`/`end_time` crashed with an unhandled 500
+
+**File**: `app/routers/bookings.py`
+**Line**: 126-131
+
+**What was wrong**: `create_booking` parsed the request datetimes with no error handling:
+
+```python
+start = parse_input_datetime(payload.start_time)
+end = parse_input_datetime(payload.end_time)
+now = datetime.utcnow()
+```
+
+`start_time`/`end_time` are declared as plain `str` in `BookingCreateRequest`, so Pydantic accepts any string. `parse_input_datetime` calls `datetime.fromisoformat(value)`, which raises `ValueError` for a non-ISO string (e.g. `"not-a-date"`); nothing caught it, so FastAPI turned it into an unhandled `500 Internal Server Error`.
+
+**Why it caused incorrect behavior**: The two other endpoints that parse client-supplied date strings — `availability` (`app/routers/rooms.py:74-77`) and `usage_report` (`app/routers/admin.py:29-33`) — both already guard their parse with `try/except ValueError` and return a clean `400 INVALID_BOOKING_WINDOW`. Only the booking-creation path left the parse unguarded, so it was the one place a bad datetime string produced an undocumented 500 instead of the documented error contract. Rule #16 (Liveness) expects the service to respond correctly rather than crash.
+
+**How it was fixed**: Wrapped the two parse calls in `try/except ValueError`, raising the same documented error the sibling endpoints already use for malformed date input:
+
+```python
+try:
+    start = parse_input_datetime(payload.start_time)
+    end = parse_input_datetime(payload.end_time)
+except ValueError:
+    raise AppError(400, "INVALID_BOOKING_WINDOW", "start_time/end_time must be valid ISO 8601 datetimes")
+now = datetime.utcnow()
+```
+
+**Verification**: `POST /bookings` with `start_time: "not-a-date"` against a valid room/token returned `500` before the fix and `400 INVALID_BOOKING_WINDOW` after. Confirmed no regression on the valid-booking golden path (UTC-offset conversion, 8h/9h duration boundaries, cancel/refund). Full suite `pytest tests/` → 98 passed.
+
 ## Test run summary
 
-All bugs verified with `pytest tests/`. The suite now spans 19 test files (`test_admin.py`, `test_auth_concurrency.py`, `test_auth_register.py`, `test_auth_rooms_full_matrix.py`, `test_auth_tokens.py`, `test_booking_detail_start_time.py`, `test_bookings_cancel.py`, `test_bookings_concurrency.py`, `test_bookings_create.py`, `test_bookings_read.py`, `test_room_stats_concurrency.py`, `test_rooms_cache_staleness.py`, `test_rooms_comprehensive.py`, `test_rooms_edge_cases.py`, `test_smoke.py`, `test_ten_concurrent_users.py`, `test_tier1_bugs.py`, `test_usage_report_cache_staleness.py`, `test_usage_report_room_creation_staleness.py`), 98 tests total, all passing, no regressions on the existing booking golden path. The concurrency suite was previously capable of hanging the whole process indefinitely (Bug 23) and now completes reliably.
+All bugs verified with `pytest tests/`. The suite spans 19 test files (`test_admin.py`, `test_auth_concurrency.py`, `test_auth_register.py`, `test_auth_rooms_full_matrix.py`, `test_auth_tokens.py`, `test_booking_detail_start_time.py`, `test_bookings_cancel.py`, `test_bookings_concurrency.py`, `test_bookings_create.py`, `test_bookings_read.py`, `test_room_stats_concurrency.py`, `test_rooms_cache_staleness.py`, `test_rooms_comprehensive.py`, `test_rooms_edge_cases.py`, `test_smoke.py`, `test_ten_concurrent_users.py`, `test_tier1_bugs.py`, `test_usage_report_cache_staleness.py`, `test_usage_report_room_creation_staleness.py`), 98 tests total, all passing, no regressions on the existing booking golden path. The concurrency suite was previously capable of hanging the whole process indefinitely (Bug 23) and now completes reliably. Bug 30 was verified by direct manual probe (no dedicated automated test), since it required an intentionally malformed request payload outside the existing test fixtures.
