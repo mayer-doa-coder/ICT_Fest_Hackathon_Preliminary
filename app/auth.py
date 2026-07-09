@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import os
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -26,6 +27,7 @@ _revoked_tokens: set[str] = set()
 # Refresh tokens that have already been redeemed via /auth/refresh, so they
 # cannot be reused.
 _used_refresh_tokens: set[str] = set()
+_refresh_lock = threading.Lock()
 
 _PBKDF2_ROUNDS = 100_000
 
@@ -90,12 +92,17 @@ def revoke_access_token(payload: dict) -> None:
     _revoked_tokens.add(payload["jti"])
 
 
-def is_refresh_token_used(jti: str) -> bool:
-    return jti in _used_refresh_tokens
+def try_consume_refresh_token(jti: str) -> bool:
+    """Atomically check-and-mark a refresh token's jti as used.
 
-
-def revoke_refresh_token(payload: dict) -> None:
-    _used_refresh_tokens.add(payload["jti"])
+    Returns True if this call is the one that consumed it (first use),
+    False if it had already been used (by this or a concurrent call).
+    """
+    with _refresh_lock:
+        if jti in _used_refresh_tokens:
+            return False
+        _used_refresh_tokens.add(jti)
+        return True
 
 
 def get_token_payload(request: Request) -> dict:
